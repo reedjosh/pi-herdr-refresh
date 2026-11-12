@@ -1,0 +1,42 @@
+{
+  "name": "pi-herdr-refresh",
+  "version": "0.1.0",
+  "description": "Restart idle Pi sessions in Herdr pointed back at their current session files",
+  "license": "MIT",
+  "author": "Joshua Reed <josh@thereedfamily.rocks>",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "herdr"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/reedjosh/pi-herdr-refresh.git"
+  },
+  "homepage": "https://github.com/reedjosh/pi-herdr-refresh#readme",
+  "bugs": {
+    "url": "https://github.com/reedjosh/pi-herdr-refresh/issues"
+  },
+  "bin": {
+    "pi-herdr-refresh": "./extensions/herdr-refresh.ts"
+  },
+  "files": [
+    "extensions",
+    "herdr-plugin.toml",
+    "CHANGELOG.md",
+    "LICENSE",
+    "README.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/herdr-refresh.ts"
+    ]
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}

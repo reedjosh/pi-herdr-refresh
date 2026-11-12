@@ -1,0 +1,24 @@
+id = "pi.refresh"
+name = "Pi Session Refresh"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Restart idle Pi sessions in Herdr pointed back at their current session files"
+platforms = ["linux", "macos"]
+
+[[actions]]
+id = "refresh-all"
+title = "Refresh All Idle Pi Sessions"
+description = "Restart all idle Pi panes in Herdr pointed at their current sessions"
+command = ["node", "extensions/herdr-refresh.ts"]
+
+[[actions]]
+id = "refresh-focused"
+title = "Refresh Focused Pi Session"
+description = "Restart only the focused Pi pane pointed at its current session"
+command = ["node", "extensions/herdr-refresh.ts", "--focused"]
+
+[[actions]]
+id = "dry-run"
+title = "Preview Pi Session Refresh"
+description = "Show which Pi panes are ready to restart and which are busy"
+command = ["node", "extensions/herdr-refresh.ts", "--dry-run", "--notify"]
