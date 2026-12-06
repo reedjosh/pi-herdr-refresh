@@ -48,12 +48,34 @@ interface PaneProcessInfo {
 	shell_pid?: number;
 }
 
+type Backend = "hc" | "herdr";
+
+interface HcListTerminal {
+	address?: string;
+	agent?: string;
+	cwd?: string;
+	state?: string;
+	status?: string;
+	turn?: number;
+}
+
+interface HcTerminal {
+	address?: string;
+	cwd?: string;
+	foreground?: ForegroundProcess;
+	labels?: Record<string, string>;
+	pid?: number;
+	state?: string;
+	status?: { app?: string; state?: string };
+	turn?: number;
+}
+
 interface RefreshTarget {
 	paneId: string;
 	workspaceId?: string;
 	piPid: number;
 	shellPid: number;
-	sessionValue: string;
+	sessionValue?: string;
 	isCaller: boolean;
 }
 
@@ -63,6 +85,7 @@ interface SkippedPane {
 }
 
 interface RefreshPlan {
+	backend: Backend;
 	createdAt: number;
 	targets: RefreshTarget[];
 	skipped: SkippedPane[];
@@ -77,6 +100,8 @@ interface RefreshResult {
 
 const SELF_PATH = fileURLToPath(import.meta.url);
 const HERDR_BIN = process.env.HERDR_BIN_PATH || "herdr";
+const HC_BIN = process.env.HC_BIN_PATH || "hc";
+const HC_SESSION_LABEL = "pi.session";
 const RUNTIME_DIR = path.join(os.tmpdir(), "pi-herdr-refresh");
 const LOCK_PATH = path.join(RUNTIME_DIR, "refresh.lock");
 const INSPECT_CONCURRENCY = 8;
@@ -116,6 +141,63 @@ function execCapture(cmd: string, args: string[], timeoutMs = 5000): Promise<str
 
 function herdr(args: string[], timeoutMs = 5000): Promise<string> {
 	return execCapture(HERDR_BIN, args, timeoutMs);
+}
+
+function hc(args: string[], timeoutMs = 5000): Promise<string> {
+	return execCapture(HC_BIN, args, timeoutMs);
+}
+
+function hcSocketPath(): string {
+	return process.env.HC_TERMINAL_SOCKET || `/run/user/${process.getuid?.() ?? 1000}/herdr-core/default.sock`;
+}
+
+function herdrSocketPath(): string {
+	return process.env.HERDR_SOCKET_PATH || path.join(os.homedir(), ".config", "herdr", "herdr.sock");
+}
+
+function detectBackend(): Backend | undefined {
+	const hasHcSocket = fs.existsSync(hcSocketPath());
+	const hasHerdrSocket = fs.existsSync(herdrSocketPath());
+	if (hasHcSocket && (process.env.HC_TERMINAL_ID || !hasHerdrSocket)) {
+		return "hc";
+	}
+	if (hasHerdrSocket && (process.env.HERDR_ENV === "1" || process.env.HERDR_SOCKET_PATH)) {
+		return "herdr";
+	}
+	return undefined;
+}
+
+function parseSessionArg(argv?: string[]): string | undefined {
+	if (!argv || argv.length === 0) return undefined;
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		if (arg === "--session" && argv[i + 1]) return argv[i + 1];
+		if (arg.startsWith("--session=")) return arg.slice("--session=".length);
+	}
+	return undefined;
+}
+
+function isHcPiTerminal(term: HcTerminal | undefined): boolean {
+	if (!term || term.state !== "live") return false;
+	if (term.status?.app === "pi") return true;
+	const fgName = term.foreground?.name;
+	if (fgName === "pi") return true;
+	return path.basename(term.foreground?.argv?.[0] ?? "") === "pi";
+}
+
+async function getHcTerminal(addr: string): Promise<HcTerminal | undefined> {
+	try {
+		const out = await hc(["get", addr, "--json"]);
+		return JSON.parse(out) as HcTerminal;
+	} catch {
+		return undefined;
+	}
+}
+
+function registerHcSessionLabel(sessionFile: string | undefined): void {
+	const termId = process.env.HC_TERMINAL_ID;
+	if (!termId || !sessionFile) return;
+	hc(["label", termId, `${HC_SESSION_LABEL}=${sessionFile}`], 3000).catch(() => {});
 }
 
 function isBusyChildArgs(args: string): boolean {
@@ -265,6 +347,7 @@ function cleanupRuntimeFiles(planPath?: string): void {
 }
 
 interface BuildPlanOptions {
+	backend: Backend;
 	callerPaneId?: string;
 	callerPiPid?: number;
 	callerSessionValue?: string;
@@ -272,7 +355,91 @@ interface BuildPlanOptions {
 	notifyHerdr: boolean;
 }
 
+async function buildHcRefreshPlan(options: BuildPlanOptions): Promise<RefreshPlan> {
+	const [rawList, busyPids] = await Promise.all([hc(["ls", "--json"]), listBusyParentPids()]);
+	const allTerms = (JSON.parse(rawList)?.terminals ?? []) as HcListTerminal[];
+	const piTerms = allTerms.filter((term) => {
+		if (term.state !== "live" || typeof term.address !== "string") return false;
+		const isCaller = options.callerPaneId !== undefined && term.address === options.callerPaneId;
+		if (term.agent !== "pi" && !isCaller) return false;
+		if (options.onlyPaneIds && !options.onlyPaneIds.has(term.address)) return false;
+		return true;
+	});
+
+	const targets: RefreshTarget[] = [];
+	const skipped: SkippedPane[] = [];
+
+	const inspected = await mapLimit(piTerms, INSPECT_CONCURRENCY, async (summary) => {
+		const paneId = summary.address!;
+		const isCaller = options.callerPaneId !== undefined && paneId === options.callerPaneId;
+		const term = await getHcTerminal(paneId);
+		if (!term || !isHcPiTerminal(term)) {
+			return { skipped: { paneId, reason: "no foreground pi process" } };
+		}
+
+		const statusState = term.status?.state;
+		if (!isCaller && statusState !== "idle" && statusState !== "done") {
+			return { skipped: { paneId, reason: statusState || "unknown" } };
+		}
+
+		const labeledSession = term.labels?.[HC_SESSION_LABEL] || parseSessionArg(term.foreground?.argv);
+		const sessionValue = isCaller ? options.callerSessionValue || labeledSession : labeledSession;
+		const isFreshEmptyTab = (term.turn ?? 0) === 0 && statusState === "idle";
+		if (!sessionValue && !isFreshEmptyTab) {
+			return { skipped: { paneId, reason: "no saved session (run /reload once to register)" } };
+		}
+
+		const sessionCwd = sessionValue ? readSessionHeaderCwd(sessionValue) : undefined;
+		const checkCwd = sessionCwd ?? term.foreground?.cwd ?? term.cwd;
+		if (checkCwd && !fs.existsSync(checkCwd)) {
+			return { skipped: { paneId, reason: "missing cwd" } };
+		}
+
+		const shellPid = term.pid;
+		if (typeof shellPid !== "number" || shellPid <= 0) {
+			return { skipped: { paneId, reason: "no shell parent" } };
+		}
+
+		const piPid = isCaller && options.callerPiPid ? options.callerPiPid : term.foreground?.pid;
+		if (typeof piPid !== "number" || piPid <= 0 || piPid === shellPid) {
+			return { skipped: { paneId, reason: "no foreground pi process" } };
+		}
+
+		if (busyPids.has(piPid)) {
+			return { skipped: { paneId, reason: "active subagents" } };
+		}
+
+		return {
+			target: {
+				paneId,
+				piPid,
+				shellPid,
+				sessionValue,
+				isCaller,
+			},
+		};
+	});
+
+	for (const entry of inspected) {
+		if (entry.target) targets.push(entry.target);
+		if (entry.skipped) skipped.push(entry.skipped);
+	}
+
+	targets.sort((a, b) => Number(b.isCaller) - Number(a.isCaller));
+
+	return {
+		backend: "hc",
+		createdAt: Date.now(),
+		targets,
+		skipped,
+		notifyHerdr: options.notifyHerdr,
+	};
+}
+
 async function buildRefreshPlan(options: BuildPlanOptions): Promise<RefreshPlan> {
+	if (options.backend === "hc") {
+		return buildHcRefreshPlan(options);
+	}
 	const [rawList, busyPids] = await Promise.all([herdr(["agent", "list"]), listBusyParentPids()]);
 	const allAgents = (JSON.parse(rawList)?.result?.agents ?? []) as HerdrAgent[];
 	const piAgents = allAgents.filter((agent) => {
@@ -342,11 +509,134 @@ async function buildRefreshPlan(options: BuildPlanOptions): Promise<RefreshPlan>
 	targets.sort((a, b) => Number(b.isCaller) - Number(a.isCaller));
 
 	return {
+		backend: "herdr",
 		createdAt: Date.now(),
 		targets,
 		skipped,
 		notifyHerdr: options.notifyHerdr,
 	};
+}
+
+async function waitForHcShellPrompt(
+	paneId: string,
+	piPid: number,
+	shellPid: number,
+	timeoutMs: number,
+): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (isPidAlive(piPid)) {
+			await sleep(50);
+			continue;
+		}
+		const term = await getHcTerminal(paneId);
+		if (term && term.state === "live" && term.foreground?.pid === shellPid) {
+			await sleep(50);
+			return true;
+		}
+		await sleep(60);
+	}
+	return false;
+}
+
+async function waitForHcPiRelaunch(
+	paneId: string,
+	oldPiPid: number,
+	shellPid: number,
+	timeoutMs: number,
+): Promise<"ready" | "exited_early" | "timeout"> {
+	const deadline = Date.now() + timeoutMs;
+	let sawForegroundChild = false;
+	await sleep(120);
+
+	while (Date.now() < deadline) {
+		const term = await getHcTerminal(paneId);
+		const fgPid = term?.foreground?.pid;
+		if (term && fgPid !== undefined && fgPid !== shellPid) {
+			sawForegroundChild = true;
+			if (fgPid !== oldPiPid && isHcPiTerminal(term)) {
+				const st = term.status?.state;
+				if (st === "idle" || st === "done") {
+					return "ready";
+				}
+			}
+		} else if (sawForegroundChild && term && fgPid === shellPid) {
+			return "exited_early";
+		}
+		await sleep(100);
+	}
+	return "timeout";
+}
+
+async function restartOneHcTarget(
+	target: RefreshTarget,
+): Promise<{ status: "restarted" | "skipped" | "failed"; reason?: string }> {
+	let sessionValue = target.sessionValue;
+
+	if (target.isCaller) {
+		const gracefulDeadline = Date.now() + 1500;
+		while (Date.now() < gracefulDeadline && isPidAlive(target.piPid)) {
+			await sleep(40);
+		}
+		if (isPidAlive(target.piPid)) {
+			try {
+				process.kill(target.piPid, "SIGTERM");
+			} catch {}
+		}
+	} else {
+		const term = await getHcTerminal(target.paneId);
+		if (!term || !isHcPiTerminal(term)) {
+			return { status: "skipped", reason: "no longer running pi" };
+		}
+		if (term.status?.state !== "idle" && term.status?.state !== "done") {
+			return { status: "skipped", reason: term.status?.state || "busy" };
+		}
+		const latestSession = term.labels?.[HC_SESSION_LABEL] || parseSessionArg(term.foreground?.argv);
+		if (latestSession) {
+			sessionValue = latestSession;
+		}
+		if (term.foreground?.pid !== target.piPid) {
+			return { status: "skipped", reason: "pid changed" };
+		}
+		if (await hasBusyChildren(target.piPid)) {
+			return { status: "skipped", reason: "active subagents" };
+		}
+
+		try {
+			process.kill(target.piPid, "SIGTERM");
+		} catch (err: any) {
+			if (err?.code !== "ESRCH") {
+				return { status: "failed", reason: `SIGTERM failed: ${err?.message ?? String(err)}` };
+			}
+		}
+	}
+
+	const shellReady = await waitForHcShellPrompt(target.paneId, target.piPid, target.shellPid, 8000);
+	if (!shellReady) {
+		return { status: "failed", reason: "timed out waiting for shell prompt" };
+	}
+
+	const resumeCommand = sessionValue ? ` pi --session ${shellQuote(sessionValue)}` : " pi";
+	for (let attempt = 1; attempt <= MAX_LAUNCH_ATTEMPTS; attempt++) {
+		try {
+			await hc(["send", "--force", target.paneId, resumeCommand]);
+		} catch (err: any) {
+			return { status: "failed", reason: err?.message ?? String(err) };
+		}
+
+		const outcome = await waitForHcPiRelaunch(target.paneId, target.piPid, target.shellPid, 15000);
+		if (outcome === "ready") {
+			return { status: "restarted" };
+		}
+		if (outcome === "timeout") {
+			return { status: "failed", reason: "pi did not become ready in terminal" };
+		}
+		if (attempt < MAX_LAUNCH_ATTEMPTS) {
+			await sleep(300 * attempt);
+		}
+	}
+
+	return { status: "failed", reason: "pi exited during startup" };
 }
 
 async function waitForShellPrompt(
@@ -451,7 +741,7 @@ async function restartOneTarget(
 		return { status: "failed", reason: "timed out waiting for shell prompt" };
 	}
 
-	const resumeCommand = ` pi --session ${shellQuote(sessionValue)}`;
+	const resumeCommand = sessionValue ? ` pi --session ${shellQuote(sessionValue)}` : " pi";
 	for (let attempt = 1; attempt <= MAX_LAUNCH_ATTEMPTS; attempt++) {
 		try {
 			await herdr(["pane", "run", target.paneId, resumeCommand]);
@@ -495,12 +785,13 @@ async function executeRefreshPlan(plan: RefreshPlan): Promise<RefreshResult> {
 	const restarted: string[] = [];
 	const skipped: SkippedPane[] = [...plan.skipped];
 	const failed: SkippedPane[] = [];
+	const restartOne = plan.backend === "hc" ? restartOneHcTarget : restartOneTarget;
 
 	const callerTargets = plan.targets.filter((target) => target.isCaller);
 	const otherTargets = plan.targets.filter((target) => !target.isCaller);
 
 	for (const caller of callerTargets) {
-		const res = await restartOneTarget(caller);
+		const res = await restartOne(caller);
 		if (res.status === "restarted") restarted.push(caller.paneId);
 		else if (res.status === "skipped") skipped.push({ paneId: caller.paneId, reason: res.reason ?? "skipped" });
 		else failed.push({ paneId: caller.paneId, reason: res.reason ?? "failed" });
@@ -510,13 +801,13 @@ async function executeRefreshPlan(plan: RefreshPlan): Promise<RefreshResult> {
 		if (index > 0) {
 			await sleep((index % RESTART_CONCURRENCY) * LAUNCH_STAGGER_MS + 100);
 		}
-		const res = await restartOneTarget(target);
+		const res = await restartOne(target);
 		if (res.status === "restarted") restarted.push(target.paneId);
 		else if (res.status === "skipped") skipped.push({ paneId: target.paneId, reason: res.reason ?? "skipped" });
 		else failed.push({ paneId: target.paneId, reason: res.reason ?? "failed" });
 	});
 
-	if (plan.notifyHerdr) {
+	if (plan.notifyHerdr && plan.backend === "herdr") {
 		await notifyHerdrToast("Pi refresh complete", summarizeCounts(restarted.length, skipped, failed));
 	}
 
@@ -533,8 +824,10 @@ function formatDryRunSummary(plan: RefreshPlan): string {
 }
 
 async function handleSlashRefresh(rawArgs: string, ctx: ExtensionCommandContext): Promise<void> {
-	if (process.env.HERDR_ENV !== "1" || !process.env.HERDR_PANE_ID) {
-		ctx.ui.notify("/refresh requires running inside a Herdr pane (HERDR_ENV=1).", "error");
+	const backend = detectBackend();
+	const callerPaneId = backend === "hc" ? process.env.HC_TERMINAL_ID : process.env.HERDR_PANE_ID;
+	if (!backend || !callerPaneId) {
+		ctx.ui.notify("/refresh requires running inside a Herdr terminal (herdr-core or Herdr TUI).", "error");
 		return;
 	}
 
@@ -553,7 +846,7 @@ async function handleSlashRefresh(rawArgs: string, ctx: ExtensionCommandContext)
 			currentOnly = true;
 		} else if (token === "dry-run" || token === "--dry-run") {
 			dryRun = true;
-		} else if (/^w[A-Za-z0-9]+:p[A-Za-z0-9]+$/.test(token)) {
+		} else if (/^w[A-Za-z0-9]+:p[A-Za-z0-9]+$/.test(token) || /^t[0-9a-z]+$/.test(token)) {
 			explicitPanes.add(token);
 		} else {
 			ctx.ui.notify("Usage: /refresh [current | dry-run | <pane-id>...]", "warning");
@@ -567,8 +860,10 @@ async function handleSlashRefresh(rawArgs: string, ctx: ExtensionCommandContext)
 		return;
 	}
 
-	const callerPaneId = process.env.HERDR_PANE_ID;
 	const callerSessionValue = ctx.sessionManager.getSessionFile() ?? ctx.sessionManager.getSessionId() ?? undefined;
+	if (backend === "hc") {
+		registerHcSessionLabel(ctx.sessionManager.getSessionFile());
+	}
 	if (currentOnly) {
 		explicitPanes.add(callerPaneId);
 	}
@@ -576,6 +871,7 @@ async function handleSlashRefresh(rawArgs: string, ctx: ExtensionCommandContext)
 	let plan: RefreshPlan;
 	try {
 		plan = await buildRefreshPlan({
+			backend,
 			callerPaneId,
 			callerPiPid: process.pid,
 			callerSessionValue,
@@ -626,8 +922,14 @@ async function handleSlashRefresh(rawArgs: string, ctx: ExtensionCommandContext)
 }
 
 export default function herdrRefreshExtension(pi: ExtensionAPI) {
-	if (process.env.HERDR_ENV !== "1" || !process.env.HERDR_PANE_ID) {
+	if (!process.env.HC_TERMINAL_ID && (process.env.HERDR_ENV !== "1" || !process.env.HERDR_PANE_ID)) {
 		return;
+	}
+
+	if (process.env.HC_TERMINAL_ID) {
+		pi.on("session_start", (_event, ctx) => {
+			registerHcSessionLabel(ctx?.sessionManager?.getSessionFile?.());
+		});
 	}
 
 	pi.registerCommand("refresh", {
@@ -651,7 +953,10 @@ function isDirectExecution(): boolean {
 	}
 }
 
-async function resolveFocusedPaneId(): Promise<string | undefined> {
+async function resolveFocusedPaneId(backend: Backend): Promise<string | undefined> {
+	if (backend === "hc") {
+		return process.env.HC_TERMINAL_ID;
+	}
 	if (process.env.HERDR_PLUGIN_CONTEXT_JSON) {
 		try {
 			const ctx = JSON.parse(process.env.HERDR_PLUGIN_CONTEXT_JSON) as { focused_pane_id?: string };
@@ -690,8 +995,9 @@ async function runCli(): Promise<void> {
 		return;
 	}
 
-	if (process.env.HERDR_ENV !== "1" && !process.env.HERDR_SOCKET_PATH) {
-		console.error("Error: pi-herdr-refresh must be run inside a Herdr session.");
+	const backend = detectBackend();
+	if (!backend) {
+		console.error("Error: pi-herdr-refresh must be run inside a Herdr session (herdr-core or Herdr TUI).");
 		process.exitCode = 1;
 		return;
 	}
@@ -728,7 +1034,7 @@ async function runCli(): Promise<void> {
 	}
 
 	if (focusedOnly) {
-		const focusedPane = await resolveFocusedPaneId();
+		const focusedPane = await resolveFocusedPaneId(backend);
 		if (!focusedPane) {
 			console.error("Could not determine focused Herdr pane.");
 			process.exitCode = 1;
@@ -745,6 +1051,7 @@ async function runCli(): Promise<void> {
 	}
 
 	const plan = await buildRefreshPlan({
+		backend,
 		onlyPaneIds: onlyPanes.size > 0 ? onlyPanes : undefined,
 		notifyHerdr: !dryRun || forceNotify,
 	});
@@ -752,7 +1059,7 @@ async function runCli(): Promise<void> {
 	if (dryRun) {
 		const summary = formatDryRunSummary(plan);
 		console.log(summary);
-		if (forceNotify) {
+		if (forceNotify && backend === "herdr") {
 			await notifyHerdrToast("Pi refresh preview", summary);
 		}
 		return;
@@ -761,7 +1068,7 @@ async function runCli(): Promise<void> {
 	if (plan.targets.length === 0) {
 		const msg = `No idle Pi panes to restart (${plan.skipped.length} skipped).`;
 		console.log(msg);
-		if (forceNotify) {
+		if (forceNotify && backend === "herdr") {
 			await notifyHerdrToast("Pi refresh skipped", msg);
 		}
 		return;
