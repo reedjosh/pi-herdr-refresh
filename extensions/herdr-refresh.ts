@@ -126,9 +126,9 @@ function shellQuote(value: string): string {
 	return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function execCapture(cmd: string, args: string[], timeoutMs = 5000): Promise<string> {
+function execCapture(cmd: string, args: string[], timeoutMs = 5000, env?: NodeJS.ProcessEnv): Promise<string> {
 	return new Promise((resolve, reject) => {
-		execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+		execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env }, (err, stdout, stderr) => {
 			if (err) {
 				const detail = stderr?.trim() || err.message;
 				reject(new Error(`${cmd} ${args.join(" ")} failed: ${detail}`));
@@ -145,6 +145,14 @@ function herdr(args: string[], timeoutMs = 5000): Promise<string> {
 
 function hc(args: string[], timeoutMs = 5000): Promise<string> {
 	return execCapture(HC_BIN, args, timeoutMs);
+}
+
+// Unset HC_TERMINAL_ID so `hc send` pastes raw shell input instead of wrapping it in `<hc from="...">...</hc>`.
+// `hc send` can wait several seconds for terminal quiet/turn detection, so give it more than the 5s default.
+function hcSend(paneId: string, text: string, timeoutMs = 15000): Promise<string> {
+	const env = { ...process.env };
+	delete env.HC_TERMINAL_ID;
+	return execCapture(HC_BIN, ["send", "--force", paneId, text], timeoutMs, env);
 }
 
 function hcSocketPath(): string {
@@ -384,8 +392,7 @@ async function buildHcRefreshPlan(options: BuildPlanOptions): Promise<RefreshPla
 
 		const labeledSession = term.labels?.[HC_SESSION_LABEL] || parseSessionArg(term.foreground?.argv);
 		const sessionValue = isCaller ? options.callerSessionValue || labeledSession : labeledSession;
-		const isFreshEmptyTab = (term.turn ?? 0) === 0 && statusState === "idle";
-		if (!sessionValue && !isFreshEmptyTab) {
+		if (!sessionValue) {
 			return { skipped: { paneId, reason: "no saved session (run /reload once to register)" } };
 		}
 
@@ -595,6 +602,9 @@ async function restartOneHcTarget(
 		if (latestSession) {
 			sessionValue = latestSession;
 		}
+		if (!sessionValue) {
+			return { status: "skipped", reason: "no saved session" };
+		}
 		if (term.foreground?.pid !== target.piPid) {
 			return { status: "skipped", reason: "pid changed" };
 		}
@@ -619,7 +629,7 @@ async function restartOneHcTarget(
 	const resumeCommand = sessionValue ? ` pi --session ${shellQuote(sessionValue)}` : " pi";
 	for (let attempt = 1; attempt <= MAX_LAUNCH_ATTEMPTS; attempt++) {
 		try {
-			await hc(["send", "--force", target.paneId, resumeCommand]);
+			await hcSend(target.paneId, resumeCommand);
 		} catch (err: any) {
 			return { status: "failed", reason: err?.message ?? String(err) };
 		}
