@@ -252,7 +252,13 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: nu
 	return results;
 }
 
-function readSessionHeaderCwd(sessionValue: string): string | undefined {
+interface SessionHeader {
+	type?: string;
+	cwd?: string;
+	parentSession?: string;
+}
+
+function readSessionHeader(sessionValue: string): SessionHeader | undefined {
 	if (!path.isAbsolute(sessionValue) || !fs.existsSync(sessionValue)) {
 		return undefined;
 	}
@@ -264,10 +270,8 @@ function readSessionHeaderCwd(sessionValue: string): string | undefined {
 		if (bytesRead <= 0) return undefined;
 		const firstLine = buf.subarray(0, bytesRead).toString("utf8").split("\n", 1)[0]?.trim();
 		if (!firstLine) return undefined;
-		const parsed = JSON.parse(firstLine) as { type?: string; cwd?: string };
-		return parsed?.type === "session" && typeof parsed.cwd === "string" && parsed.cwd.length > 0
-			? parsed.cwd
-			: undefined;
+		const parsed = JSON.parse(firstLine) as SessionHeader;
+		return parsed?.type === "session" ? parsed : undefined;
 	} catch {
 		return undefined;
 	} finally {
@@ -277,6 +281,31 @@ function readSessionHeaderCwd(sessionValue: string): string | undefined {
 			} catch {}
 		}
 	}
+}
+
+function readSessionHeaderCwd(sessionValue: string): string | undefined {
+	return readSessionHeader(sessionValue)?.cwd || undefined;
+}
+
+// pi-subagents stores each child at `<parent session>/<run id>/run-<n>/session.jsonl`.
+const SUBAGENT_SESSION = /^(.+)\/[^/]+\/run-\d+\/session\.jsonl$/;
+
+/**
+ * Subagents inherit the parent's terminal, so a pane can report a child's session. Walk up to the main session, through
+ * nested children. Forks also record `parentSession`, so only follow it from a subagent path. Returns undefined when the
+ * main session file is gone, because resuming the child would be worse than skipping the pane.
+ */
+function resolveMainSession(sessionValue: string | undefined): string | undefined {
+	let current = sessionValue;
+	const seen = new Set<string>();
+	while (current) {
+		const match = SUBAGENT_SESSION.exec(current);
+		if (!match) return current === sessionValue || fs.existsSync(current) ? current : undefined;
+		if (seen.has(current)) return undefined;
+		seen.add(current);
+		current = readSessionHeader(current)?.parentSession || `${match[1]}.jsonl`;
+	}
+	return undefined;
 }
 
 function findPiProcess(info: PaneProcessInfo, expectedPid?: number): ForegroundProcess | undefined {
@@ -379,6 +408,10 @@ async function buildHcRefreshPlan(options: BuildPlanOptions): Promise<RefreshPla
 
 	const inspected = await mapLimit(piTerms, INSPECT_CONCURRENCY, async (summary) => {
 		const paneId = summary.address!;
+		// `hc ls` includes connected machines, whose pids and session files mean nothing here.
+		if (paneId.includes("/")) {
+			return { skipped: { paneId, reason: "other machine (run /refresh there)" } };
+		}
 		const isCaller = options.callerPaneId !== undefined && paneId === options.callerPaneId;
 		const term = await getHcTerminal(paneId);
 		if (!term || !isHcPiTerminal(term)) {
@@ -391,7 +424,9 @@ async function buildHcRefreshPlan(options: BuildPlanOptions): Promise<RefreshPla
 		}
 
 		const labeledSession = term.labels?.[HC_SESSION_LABEL] || parseSessionArg(term.foreground?.argv);
-		const sessionValue = isCaller ? options.callerSessionValue || labeledSession : labeledSession;
+		const sessionValue = resolveMainSession(
+			isCaller ? options.callerSessionValue || labeledSession : labeledSession,
+		);
 		if (!sessionValue) {
 			return { skipped: { paneId, reason: "no saved session (run /reload once to register)" } };
 		}
@@ -466,9 +501,9 @@ async function buildRefreshPlan(options: BuildPlanOptions): Promise<RefreshPlan>
 			return { skipped: { paneId, reason: agent.agent_status || "unknown" } };
 		}
 
-		const sessionValue = isCaller
-			? options.callerSessionValue || agent.agent_session?.value
-			: agent.agent_session?.value;
+		const sessionValue = resolveMainSession(
+			isCaller ? options.callerSessionValue || agent.agent_session?.value : agent.agent_session?.value,
+		);
 		if (!sessionValue) {
 			return { skipped: { paneId, reason: "no saved session" } };
 		}
@@ -598,7 +633,9 @@ async function restartOneHcTarget(
 		if (term.status?.state !== "idle" && term.status?.state !== "done") {
 			return { status: "skipped", reason: term.status?.state || "busy" };
 		}
-		const latestSession = term.labels?.[HC_SESSION_LABEL] || parseSessionArg(term.foreground?.argv);
+		const latestSession = resolveMainSession(
+			term.labels?.[HC_SESSION_LABEL] || parseSessionArg(term.foreground?.argv),
+		);
 		if (latestSession) {
 			sessionValue = latestSession;
 		}
@@ -724,8 +761,9 @@ async function restartOneTarget(
 		if (livePane.agent_status !== "idle" && livePane.agent_status !== "done") {
 			return { status: "skipped", reason: livePane.agent_status || "busy" };
 		}
-		if (livePane.agent_session?.value) {
-			sessionValue = livePane.agent_session.value;
+		const latestSession = resolveMainSession(livePane.agent_session?.value);
+		if (latestSession) {
+			sessionValue = latestSession;
 		}
 
 		const procInfo = await getPaneProcessInfo(target.paneId);
@@ -938,6 +976,8 @@ export default function herdrRefreshExtension(pi: ExtensionAPI) {
 
 	if (process.env.HC_TERMINAL_ID) {
 		pi.on("session_start", (_event, ctx) => {
+			// Headless subagents inherit HC_TERMINAL_ID and must not replace the main session's label.
+			if (ctx?.mode !== "tui") return;
 			registerHcSessionLabel(ctx?.sessionManager?.getSessionFile?.());
 		});
 	}
